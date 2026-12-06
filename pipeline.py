@@ -59,6 +59,12 @@ def make_context(root, options, baseline, history):
 
 
 def optimize(directory: Path, options: dict, cancel, update, proposer=propose, runner_factory=Runner):
+    """Run one experiment synchronously; update(...) reports progress to its caller.
+
+    For API jobs the caller is JobStore.run on its executor thread. Runner waits
+    for separate worker processes to build/test code; proposer calls the model.
+    Neither this function nor the execution worker pulls jobs from a queue.
+    """
     runner = runner_factory(cancel, time.monotonic() + 900)
     original = directory / "original"
     validate_drivers(original, options.get("protected_main", {}))

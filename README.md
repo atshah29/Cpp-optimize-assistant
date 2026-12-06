@@ -217,6 +217,42 @@ Job A
 
 The [job queue](jobs.py) is a waiting list of work to execute. It processes one job at a time: while Job A runs, Job B waits. This keeps HTTP requests responsive and reduces interference between benchmarks. The queue stores status locally as JSON; it does not require Redis or a database. Interrupted browser jobs are marked failed after a server restart. The separate benchmark-suite CLI can resume between completed benchmarks.
 
+#### Following a submission through the code
+
+There are **two separate thread handoffs**. Upload preparation uses Starlette's shared thread pool. Long-running jobs use a different pool owned by `JobStore`, with one worker thread. Neither pool is created anew for each upload.
+
+1. **Server startup:** `lifespan()` in [main.py](main.py) creates one `JobStore` instance and puts it on `app.state.jobs`. Requests in that API process share this instance. Its constructor creates the optimizer executor and restores saved status records.
+2. **Click Submit:** React sends the project and JSON options to `POST /api/jobs`. The route named `submit()` writes the upload to a temporary directory.
+3. **Prepare the project:** `await run_in_threadpool(prepare_and_submit, ...)` asks Starlette to run the blocking extraction/validation work on a shared worker thread. The HTTP handler waits for this preparation without occupying the async event loop with that work. `prepare_and_submit()` unpacks the project, merges manifest and form options, validates them, and calls the shared store's `submit()` method.
+4. **Create and enqueue the job:** `JobStore.submit()` assigns an ID, moves the project to `.optimizer-jobs/<id>/original`, records its options and queued status, and creates a cancellation flag. It then calls `self.pool.submit(self.run, identifier)`. The task in the executor's queue is a function to call plus its argument: `self.run` and the job ID. The project and configuration live in the store/directory; the queue is not a list of configurations.
+5. **Return to the browser:** enqueueing returns without waiting for optimization. The API sends HTTP **202 Accepted** with the job ID and queued status snapshot. A background job may already have started by the time the browser receives this response. Preparation errors instead return an error response without scheduling an optimization.
+6. **Execute in the background:** Python's `ThreadPoolExecutor` supplies the queue-consumer logic internally. When its sole worker is available, it calls `JobStore.run(id)`. There is no separate async polling loop to find in this repository. `run()` is a normal synchronous function that marks the job running and calls `pipeline.optimize(...)`.
+7. **Measure and propose:** the pipeline calls `Runner.evaluate(...)` to build/check/measure the original. In optimize mode it requests model edits, applies them to candidate copies, and evaluates those candidates. Runner launches `worker.py` as a separate process, inside Docker or on the host. This execution worker is different from the executor's Python thread.
+8. **Show progress and results:** the pipeline calls an `update` callback that saves changes through `JobStore.update(id, ...)`. React requests `GET /api/jobs/<id>` roughly every 1.2 seconds to read those changes. After the pipeline writes the report/archive and returns, `JobStore.run()` marks the job completed; React fetches the report. Errors or cancellation produce their respective final statuses.
+
+```text
+API process starts
+  └─ shared JobStore + single-worker optimizer executor
+
+Browser POST /api/jobs
+  └─ API submit() saves upload
+      └─ Starlette thread: prepare_and_submit()
+          └─ JobStore.submit() records job and enqueues run(id)
+              ├─ returns job snapshot → HTTP 202 → browser polls status
+              └─ optimizer executor thread, when available:
+                  JobStore.run(id)
+                    └─ pipeline.optimize(...)
+                        ├─ update(...) → saved job status
+                        ├─ model proposals (optimize mode)
+                        └─ Runner.evaluate(...)
+                            └─ separate worker.py process
+                                └─ compile, run, check, measure
+```
+
+The callback `lambda **changes: self.update(identifier, **changes)` simply remembers which job to update. For example, when the pipeline calls `update(stage="Building and validating original", progress=5)`, it becomes `store.update(job_id, stage="Building and validating original", progress=5)`. It executes on the same optimizer thread; it does not start another thread or send an HTTP request.
+
+With three accepted jobs, A can run while B and C wait; a fourth is rejected until there is room. The lock protects short updates to shared records, not the entire optimization, so status requests can still read progress. Cancellation sets a flag that running code checks; it does not forcibly kill the executor thread. The executor queue is in memory, while job status is persisted on disk. This design assumes a single API process: launching multiple Uvicorn workers would create separate stores and executors, not one shared queue.
+
 ### 3. What configuration and workloads look like
 
 Imagine this uploaded project:

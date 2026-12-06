@@ -74,6 +74,8 @@ class RequestLimit:
 
 @asynccontextmanager
 async def lifespan(application):
+    # One shared store per API process, created at startup, not per upload.
+    # Its own single-worker pool coordinates the long-running jobs.
     application.state.jobs = JobStore(Path(os.getenv("OPTIMIZER_JOB_DIR", str(ROOT / ".optimizer-jobs"))))
     yield
     await run_in_threadpool(application.state.jobs.close)
@@ -104,6 +106,7 @@ async def health():
 
 
 def prepare_and_submit(upload: Path, name: str, raw_options: dict, store: JobStore, parent: Path):
+    """Unpack and validate an upload, then enqueue it; do not run optimization here."""
     project = parent / "project"
     project.mkdir()
     if name.lower().endswith(".zip"):
@@ -121,6 +124,8 @@ def prepare_and_submit(upload: Path, name: str, raw_options: dict, store: JobSto
     defaults = json.loads(manifest.read_text()) if manifest.exists() else {}
     if not isinstance(defaults, dict):
         raise ValueError("optimizer.json must contain an object")
+    # Upload form options override optimizer.json; Options fills missing defaults
+    # and validates the combined configuration. It does not generate test cases.
     options = Options.model_validate({**defaults, **raw_options})
     files = source_files(project)
     if not files:
@@ -128,6 +133,8 @@ def prepare_and_submit(upload: Path, name: str, raw_options: dict, store: JobSto
     for name in options.sources + options.include_dirs + options.editable_files + [options.working_dir]:
         if not inside(project, name).exists():
             raise ValueError(f"Project path does not exist: {name}")
+    # submit moves the project into persistent job storage before this request's
+    # temporary directory is removed, and returns a job/status snapshot.
     return store.submit(project, options.model_dump())
 
 
@@ -147,6 +154,10 @@ async def submit(request: Request, project: UploadFile = File(...), options: str
                     if total > MAX_UPLOAD:
                         raise HTTPException(413, "Upload exceeds 20 MiB")
                     output.write(chunk)
+            # Handoff 1: use Starlette's shared worker threads for blocking ZIP/
+            # filesystem preparation. This does not create a new pool per request.
+            # Await preparation + enqueueing only, not the whole optimization.
+            # JobStore.submit makes handoff 2 into its separate optimizer pool.
             return await run_in_threadpool(
                 prepare_and_submit, upload, project.filename or "", raw, request.app.state.jobs, parent
             )
